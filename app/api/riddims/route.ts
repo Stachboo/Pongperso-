@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
-import { put, list, BlobPreconditionFailedError } from '@vercel/blob';
+import { put, BlobPreconditionFailedError } from '@vercel/blob';
+import { CATALOGUE_PATH, getCatalogueBlob } from '@/lib/catalogue-blob';
 import { RIDDIMS_TAG } from '@/lib/data';
 import { verifyToken } from '@/lib/auth';
-
-const BLOB_NAME = 'riddims.json';
 
 /** Coerce une valeur de vues en entier fini >= 0 (null si invalide). */
 function normalizeViews(value: unknown): number | null {
@@ -48,8 +47,7 @@ function ensureVoicingIds(riddims: { voicings: { id?: string }[] }[]): boolean {
 class StaleCatalogueError extends Error {}
 
 async function readRiddims() {
-  const { blobs } = await list({ prefix: BLOB_NAME });
-  const blob = blobs.find((item) => item.pathname === BLOB_NAME);
+  const blob = await getCatalogueBlob();
 
   if (!blob) {
     // La copie évite de modifier en mémoire le module JSON partagé entre requêtes.
@@ -59,8 +57,7 @@ async function readRiddims() {
   }
 
   // Le CDN peut servir un objet périmé même si la requête contourne le cache local.
-  // On compare l'ETag reçu à la version actuelle du listing avant toute utilisation.
-  if (!blob.etag || blob.etag.startsWith('W/')) throw new StaleCatalogueError();
+  // On compare l'ETag reçu à celui des métadonnées avant toute utilisation.
   const url = `${blob.url}?v=${blob.uploadedAt.getTime()}`;
   const response = await fetch(url, { cache: 'no-store' });
   const responseEtag = response.headers.get('etag');
@@ -73,7 +70,7 @@ async function readRiddims() {
 }
 
 async function writeRiddims(data: unknown[], etag: string | null) {
-  await put(BLOB_NAME, JSON.stringify(data, null, 2), {
+  await put(CATALOGUE_PATH, JSON.stringify(data, null, 2), {
     access: 'public',
     addRandomSuffix: false,
     allowOverwrite: etag !== null,
