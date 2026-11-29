@@ -7,11 +7,9 @@
    ══════════════════════════════════════════════════════════════════════════════ */
 
 import { unstable_cache } from 'next/cache';
-import { list } from '@vercel/blob';
+import { getCatalogueBlob } from '@/lib/catalogue-blob';
 import type { Riddim } from '@/types/riddim';
 import seedData from '@/data/riddims.json';
-
-const BLOB_NAME = 'riddims.json';
 
 /** Données embarquées — utilisées pour initialiser un magasin vide. */
 const seed: Riddim[] = seedData as Riddim[];
@@ -27,10 +25,8 @@ async function readRiddimsFromBlob(): Promise<Riddim[]> {
     return seed;
   }
 
-  const { blobs } = await list({ prefix: BLOB_NAME });
-  if (blobs.length === 0) return seed;
-  const blob = blobs.find((item) => item.pathname === BLOB_NAME);
-  if (!blob || !blob.etag) throw new Error('Métadonnées du catalogue Blob indisponibles');
+  const blob = await getCatalogueBlob();
+  if (blob === null) return seed;
   const res = await fetch(`${blob.url}?v=${blob.uploadedAt.getTime()}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Lecture du catalogue Blob impossible (HTTP ${res.status})`);
   // La compression HTTP peut ajouter le préfixe faible W/ au même ETag.
@@ -45,11 +41,11 @@ async function readRiddimsFromBlob(): Promise<Riddim[]> {
 
 /**
  * Tous les riddims — mis en cache et tagués 'riddims'.
- * Revalidés au plus tard après 60 secondes ou via revalidateTag('riddims').
+ * Revalidés après 15 minutes ou dès qu'une écriture admin invalide le tag.
  */
 export const getAllRiddims = unstable_cache(readRiddimsFromBlob, ['all-riddims'], {
   tags: [RIDDIMS_TAG],
-  revalidate: 60,
+  revalidate: 15 * 60,
 });
 
 /** Un riddim par ID. */

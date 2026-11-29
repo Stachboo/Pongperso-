@@ -5,6 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 const { webcrypto } = require('node:crypto');
+const { BlobNotFoundError, BlobStoreSuspendedError } = require('@vercel/blob');
+
+async function missingCatalogue() { throw new BlobNotFoundError(); }
 
 const root = path.resolve(__dirname, '..');
 
@@ -15,6 +18,8 @@ function load(relative, mocks = {}) {
   const module = { exports: {} };
   const context = { module, exports: module.exports, process, crypto: webcrypto, TextEncoder, btoa, atob, Date, Number, Array, Uint8Array, console, fetch: mocks.$fetch || globalThis.fetch,
     require(name) {
+      if (name === '@/lib/catalogue-blob') return load('lib/catalogue-blob.ts', mocks);
+      if (name === '@vercel/blob' && Object.hasOwn(mocks, name)) return { BlobNotFoundError, ...mocks[name] };
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name === '@/lib/auth') return load('lib/auth.ts');
       return require(name);
@@ -78,7 +83,7 @@ test('catalogue writes reject unauthenticated callers even without middleware', 
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse },
     'next/cache': { revalidateTag() {} },
-    '@vercel/blob': { list() { throw new Error('must not touch storage'); } },
+    '@vercel/blob': { head() { throw new Error('must not touch storage'); } },
     '@/lib/data': {},
   });
   const response = await POST({ cookies: { get: () => undefined }, json: async () => { readBody = true; return {}; } });
@@ -92,7 +97,7 @@ test('anonymous catalogue reads never initialize or migrate storage', async () =
   const { GET } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse },
     'next/cache': { revalidateTag() {} },
-    '@vercel/blob': { list: async () => ({ blobs: [] }), put: async () => { writes++; } },
+    '@vercel/blob': { head: missingCatalogue, put: async () => { writes++; } },
     '@/lib/data': {},
     '@/data/riddims.json': { default: [{ id: 1, voicings: [{ title: 'Example' }] }] },
   });
@@ -104,6 +109,34 @@ test('anonymous catalogue reads never initialize or migrate storage', async () =
   assert.equal(writes, 0);
 });
 
+test('Blob failures never initialize, migrate or overwrite the catalogue', async () => {
+  process.env.AUTH_SECRET = 'test-secret-for-unit-tests';
+  const token = await load('lib/auth.ts').createToken('test-admin');
+  const anonymous = { cookies: { get: () => undefined } };
+  const admin = {
+    cookies: { get: () => ({ value: token }) },
+    json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }),
+  };
+  for (const error of [new BlobStoreSuspendedError(), new Error('storage unavailable')]) {
+    const head = test.mock.fn(async () => { throw error; });
+    const put = test.mock.fn();
+    const fetch = test.mock.fn();
+    const { GET, POST } = load('app/api/riddims/route.ts', {
+      'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
+      '@vercel/blob': { head, put }, $fetch: fetch,
+      '@/data/riddims.json': { default: [{ id: 1, voicings: [{ title: 'Example' }] }] },
+    });
+    for (const response of [await GET(anonymous), await GET(admin), await POST(admin)]) {
+      assert.equal(response.status, 503);
+    }
+    assert.deepEqual(head.mock.calls.map(call => Array.from(call.arguments)), [
+      ['riddims.json'], ['riddims.json'], ['riddims.json'],
+    ]);
+    assert.equal(put.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+  }
+});
+
 test('authenticated catalogue reads persist stable IDs before editing', async () => {
   process.env.AUTH_SECRET = 'test-secret-for-unit-tests';
   const token = await load('lib/auth.ts').createToken('test-admin');
@@ -111,7 +144,7 @@ test('authenticated catalogue reads persist stable IDs before editing', async ()
   const { GET } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse },
     'next/cache': { revalidateTag() {} },
-    '@vercel/blob': { list: async () => ({ blobs: [] }), put: async (_name, body) => { writes.push(JSON.parse(body)); } },
+    '@vercel/blob': { head: missingCatalogue, put: async (_name, body) => { writes.push(JSON.parse(body)); } },
     '@/lib/data': {},
     '@/data/riddims.json': { default: [{ id: 1, voicings: [{ title: 'Example' }] }] },
   });
@@ -156,7 +189,7 @@ test('a stale CDN response cannot be used to overwrite the current catalogue', a
   let writes = 0;
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"new"', uploadedAt: new Date() }] }), put: async () => { writes++; } },
+    '@vercel/blob': { head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"new"', uploadedAt: new Date() }), put: async () => { writes++; } },
     $fetch: async () => ({ ok: true, headers: { get: () => '"old"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
@@ -175,7 +208,7 @@ test('catalogue reads fail closed if an ETag is missing or the blob request fail
   ]) {
     const { GET } = load('app/api/riddims/route.ts', {
       'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-      '@vercel/blob': { list: async () => ({ blobs: [blob] }) }, $fetch: fetch,
+      '@vercel/blob': { head: async () => blob }, $fetch: fetch,
     });
     const response = await GET(request);
     assert.equal(response.status, 503);
@@ -186,7 +219,7 @@ test('catalogue signals a verified blob only when the ETags match', async () => 
   process.env.AUTH_SECRET = 'test-secret-for-unit-tests';
   const { GET } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }] }) },
+    '@vercel/blob': { head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }) },
     $fetch: async () => ({ ok: true, headers: { get: () => '"current"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await GET({ cookies: { get: () => undefined } });
@@ -200,7 +233,7 @@ test('an update uses the ETag of the content read as an atomic precondition', as
   let putOptions;
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }] }), put: async (_name, _body, options) => { putOptions = options; } },
+    '@vercel/blob': { head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }), put: async (_name, _body, options) => { putOptions = options; } },
     $fetch: async () => ({ ok: true, headers: { get: () => '"current"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
@@ -214,7 +247,7 @@ test('a compressed response with a matching weak ETag preserves the strong ETag 
   let putOptions;
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }] }), put: async (_name, _body, options) => { putOptions = options; } },
+    '@vercel/blob': { head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }), put: async (_name, _body, options) => { putOptions = options; } },
     $fetch: async () => ({ ok: true, headers: { get: () => 'W/"current"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
@@ -228,7 +261,7 @@ test('a compressed stale response with a different weak ETag is rejected', async
   let writes = 0;
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }] }), put: async () => { writes++; } },
+    '@vercel/blob': { head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }), put: async () => { writes++; } },
     $fetch: async () => ({ ok: true, headers: { get: () => 'W/"old"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
@@ -242,7 +275,7 @@ test('concurrent modification returns a conflict without reporting success', asy
   class BlobPreconditionFailedError extends Error {}
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { BlobPreconditionFailedError, list: async () => ({ blobs: [{ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }] }), put: async () => { throw new BlobPreconditionFailedError(); } },
+    '@vercel/blob': { BlobPreconditionFailedError, head: async () => ({ pathname: 'riddims.json', url: 'https://example.test/riddims.json', etag: '"current"', uploadedAt: new Date() }), put: async () => { throw new BlobPreconditionFailedError(); } },
     $fetch: async () => ({ ok: true, headers: { get: () => '"current"' }, json: async () => [{ id: 1, voicings: [] }] }),
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
@@ -255,7 +288,7 @@ test('initial catalogue creation does not permit overwriting a concurrently crea
   let putOptions;
   const { POST } = load('app/api/riddims/route.ts', {
     'next/server': { NextResponse }, 'next/cache': { revalidateTag() {} }, '@/lib/data': {},
-    '@vercel/blob': { list: async () => ({ blobs: [] }), put: async (_name, _body, options) => { putOptions = options; } },
+    '@vercel/blob': { head: missingCatalogue, put: async (_name, _body, options) => { putOptions = options; } },
     '@/data/riddims.json': { default: [{ id: 1, voicings: [] }] },
   });
   const response = await POST({ cookies: { get: () => ({ value: token }) }, json: async () => ({ action: 'add-voicing', riddimId: 1, artist: 'A', title: 'B' }) });
